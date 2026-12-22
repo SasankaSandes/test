@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Just Us: two-person video call</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:16px/1.4 system-ui,sans-serif;background:#111418;color:#f2f4f7;height:100dvh;overflow:hidden}
+#remote{width:100%;height:100%;object-fit:contain;background:#111418}
+#local{position:fixed;top:16px;right:16px;width:min(30vw,220px);border-radius:12px;transform:scaleX(-1);background:#222}
+#local:not(.on),#bar[hidden]{display:none}
+#panel{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center;padding:24px;pointer-events:none}
+#panel>*{pointer-events:auto}
+#status{max-width:32ch;font-size:18px}
+#bar{position:fixed;left:0;right:0;bottom:max(20px,env(safe-area-inset-bottom));display:flex;justify-content:center;gap:10px;flex-wrap:wrap;padding:0 12px}
+button{font:inherit;border:0;border-radius:999px;padding:12px 20px;background:#2b313a;color:#fff;cursor:pointer;min-height:48px}
+button.primary{background:#2563eb}
+button.off{background:#f2f4f7;color:#111418}
+button.end{background:#c62828}
+button:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}
+</style>
+</head>
+<body>
+<video id="remote" autoplay playsinline></video>
+<video id="local" autoplay playsinline muted></video>
+<main id="panel">
+  <h1>Just Us</h1>
+  <p id="status" role="status">A private video call for two people.</p>
+  <button id="start" class="primary">Start call</button>
+</main>
+<nav id="bar" hidden>
+  <button id="copy" class="primary">Copy invite link</button>
+  <button id="mic" aria-pressed="false">Mute</button>
+  <button id="cam" aria-pressed="false">Camera off</button>
+  <button id="end" class="end">Leave</button>
+</nav>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let room = location.hash.slice(1);
+if (!/^[a-z0-9]{16}$/.test(room)) {
+  room = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => (b % 36).toString(36)).join('');
+  history.replaceState(null, '', '#' + room);
+} else {
+  $('start').textContent = 'Join call';
+}
+const HOST = 'justus-' + room;
+let peer, stream, call, link, isHost, retry, done = false;
+
+const say = text => { $('status').textContent = text; $('status').hidden = !text; };
+const panel = show => { document.querySelector('h1').hidden = !show; };
+
+$('start').onclick = async () => {
+  $('start').hidden = true;
+  if (!window.Peer) return fail('Could not load the call library. Check your connection and reload.');
+  say('Allow camera and microphone…');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+  } catch (e) {
+    return fail('Camera or microphone blocked. Allow both in your browser, then reload.');
+  }
+  $('local').srcObject = stream;
+  $('local').classList.add('on');
+  $('bar').hidden = false;
+  panel(false);
+  open(true);
+};
+
+// The first person in takes the room's ID; the second gets a random one and calls it.
+function open(asHost) {
+  isHost = asHost;
+  say('Connecting…');
+  peer = asHost ? new Peer(HOST, window.PEER_OPTIONS) : new Peer(window.PEER_OPTIONS);
+  peer.on('open', () => asHost ? waiting() : dial());
+  peer.on('connection', c => {
+    if (link && link.open && link.peer !== c.peer) {
+      c.on('open', () => { c.send('full'); setTimeout(() => c.close(), 500); });
+      return;
+    }
+    watch(c);
+  });
+  peer.on('call', incoming => {
+    if (call && call.peer !== incoming.peer) return incoming.close();
+    call = incoming;
+    incoming.answer(stream);
+    show(incoming);
+  });
+  peer.on('disconnected', () => { if (!done && !peer.destroyed) peer.reconnect(); });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id') { peer.destroy(); return open(false); }
+    if (e.type === 'peer-unavailable') return again();
+    say('Connection problem (' + e.type + '). Reload to try again.');
+  });
+}
+
+function waiting() { say('Waiting for the other person. Send them the invite link.'); }
+
+function dial() {
+  watch(peer.connect(HOST, { reliable: true }));
+  call = peer.call(HOST, stream);
+  show(call);
+}
+
+function watch(c) {
+  link = c;
+  c.on('data', msg => {
+    if (msg === 'full') fail('This call already has two people.');
+    if (msg === 'bye') gone(c);
+  });
+  c.on('close', () => gone(c));
+}
+
+function show(current) {
+  current.on('stream', remote => {
+    $('remote').srcObject = remote;
+    $('remote').play().catch(() => {});
+    say('');
+  });
+  current.peerConnection.addEventListener('connectionstatechange', () => {
+    if (current !== call) return;
+    const state = current.peerConnection.connectionState;
+    if (state === 'failed') say('Could not connect on this network. Try another Wi-Fi or mobile data.');
+    if (state === 'disconnected') say('Connection unstable…');
+    if (state === 'connected') say('');
+  });
+}
+
+function gone(c) {
+  if (done || c !== link) return;
+  call && call.close();
+  call = link = null;
+  $('remote').srcObject = null;
+  if (isHost) return waiting();
+  again(); // the first person left: take over the room
+}
+
+function again() {
+  if (done) return;
+  clearTimeout(retry);
+  call = link = null;
+  peer.destroy();
+  say('Waiting for the other person…');
+  retry = setTimeout(() => open(true), 2000);
+}
+
+function fail(text) {
+  done = true;
+  clearTimeout(retry);
+  peer && peer.destroy();
+  stream && stream.getTracks().forEach(t => t.stop());
+  $('local').classList.remove('on');
+  $('remote').srcObject = null;
+  $('bar').hidden = true;
+  panel(true);
+  say(text);
+}
+
+function toggle(button, kind, on, off) {
+  const track = stream.getTracks().find(t => t.kind === kind);
+  track.enabled = !track.enabled;
+  button.textContent = track.enabled ? on : off;
+  button.classList.toggle('off', !track.enabled);
+  button.setAttribute('aria-pressed', !track.enabled);
+}
+$('mic').onclick = e => toggle(e.target, 'audio', 'Mute', 'Unmute');
+$('cam').onclick = e => toggle(e.target, 'video', 'Camera off', 'Camera on');
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(location.href); $('copy').textContent = 'Link copied'; }
+  catch (e) { prompt('Copy this link', location.href); }
+  setTimeout(() => $('copy').textContent = 'Copy invite link', 2000);
+};
+function bye() { link && link.open && link.send('bye'); }
+$('end').onclick = () => { bye(); setTimeout(() => fail('You left the call. Reload to rejoin.'), 200); };
+addEventListener('pagehide', () => { bye(); peer && peer.destroy(); });
+</script>
+</body>
+</html>
